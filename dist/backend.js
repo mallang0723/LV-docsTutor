@@ -1,4 +1,27 @@
 // @bun
+// src/timeout.js
+var HOST_TIMEOUT_MS = 30000;
+
+class HostTimeoutError extends Error {
+  constructor(label, ms) {
+    super(`${label}: ${ms / 1000}\uCD08 \uC751\uB2F5 \uC2DC\uAC04 \uCD08\uACFC. \uC644\uB8CC\uB41C \uBCC0\uACBD\uC774 \uB0A8\uC744 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uC11C\uBC84 \uC0C1\uD0DC\uC640 \uB2E8\uACC4 \uB85C\uADF8\uB97C \uD655\uC778\uD558\uC138\uC694.`);
+    this.name = "HostTimeoutError";
+  }
+}
+async function withTimeout(label, invoke, ms = HOST_TIMEOUT_MS) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(invoke),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new HostTimeoutError(label, ms)), ms);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // glossary.json
 var glossary_default = [
   { en: "World Book", ko: "\uC6D4\uB4DC\uBD81", aliases: ["World Books"], topic: "world-books/" },
@@ -134,34 +157,77 @@ async function allPages(load) {
   }
   throw Error("\uBAA9\uB85D \uD06C\uAE30\uAC00 \uD55C\uB3C4\uB97C \uB118\uC5C8\uC2B5\uB2C8\uB2E4.");
 }
-function createService(api) {
-  const busy = new Set;
+function createService(api, { timeoutMs = HOST_TIMEOUT_MS } = {}) {
+  const busy = new Set, unsettled = new Map;
   let alive = true;
+  const log = (step) => {
+    const line = `[docs-tutor] step ${step}`;
+    if (api.log?.info)
+      api.log.info(line);
+    else
+      console.info(line);
+  };
+  function operation(user, progress = () => {}) {
+    const step = (value) => {
+      log(value);
+      progress(value);
+    };
+    const call = async (name, invoke) => {
+      check();
+      step(`${name} start`);
+      const active = unsettled.get(user) || new Set;
+      unsettled.set(user, active);
+      const request = Promise.resolve().then(invoke);
+      active.add(request);
+      const settled = () => {
+        active.delete(request);
+        if (!active.size)
+          unsettled.delete(user);
+      };
+      request.then(settled, settled);
+      try {
+        const result = await withTimeout(name, () => request, timeoutMs);
+        check();
+        step(`${name} done`);
+        return result;
+      } catch (error) {
+        step(`${name} ${error instanceof HostTimeoutError ? "timeout" : "error"}`);
+        throw Error(error instanceof HostTimeoutError ? error.message : `${name}: ${error?.message || String(error)}`, { cause: error });
+      }
+    };
+    return { step, call };
+  }
   const check = () => {
     if (!alive)
       throw Error("\uD655\uC7A5\uC774 \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4. \uC644\uB8CC\uB41C \uBCC0\uACBD\uC740 \uC720\uC9C0\uB429\uB2C8\uB2E4.");
   };
-  async function characters(user) {
-    return (await allPages((opts) => api.characters.list({ ...opts, userId: user }))).map(({ id, name }) => ({ id, name }));
+  async function characters(user, progress) {
+    const { call } = operation(user, progress);
+    return (await allPages((opts) => call("characters.list", () => api.characters.list({ ...opts, userId: user })))).map(({ id, name }) => ({ id, name }));
   }
-  async function run(user, input) {
+  async function run(user, input, progress) {
     if (busy.has(user))
       throw Error("\uC774\uBBF8 \uC791\uC5C5 \uC911\uC785\uB2C8\uB2E4.");
+    if (unsettled.has(user))
+      throw Error("\uC774\uC804 \uD638\uC2A4\uD2B8 \uD638\uCD9C\uC758 \uC644\uB8CC \uC5EC\uBD80\uAC00 \uBD88\uBA85\uD655\uD569\uB2C8\uB2E4. \uC11C\uBC84 \uC0C1\uD0DC\uB97C \uD655\uC778\uD558\uACE0 \uC751\uB2F5 \uBCF5\uAD6C \uD6C4 \uC7AC\uC2E4\uD589\uD558\uC138\uC694.");
+    const { step, call } = operation(user, progress);
     busy.add(user);
     try {
       check();
+      step("validate");
       if (!Array.isArray(input.characterIds) || !input.characterIds.length || input.characterIds.length > 100)
         throw Error("\uCE90\uB9AD\uD130\uB97C \uCD5C\uC18C 1\uAC1C \uC120\uD0DD\uD574\uC57C \uD569\uB2C8\uB2E4.");
       if (!Array.isArray(input.docs) || input.docs.length !== TARGET_DOCS.length || new Set(input.docs.map((d) => d.path)).size !== TARGET_DOCS.length || input.docs.some((d) => !TARGET_DOCS.includes(d.path) || typeof d.content !== "string" || !d.content.trim() || d.content.length > 150000))
         throw Error("docs\uB97C \uC77D\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: \uD654\uC774\uD2B8\uB9AC\uC2A4\uD2B8 \uC6D0\uBB38\uC774 \uBAA8\uB450 \uD544\uC694\uD569\uB2C8\uB2E4.");
       for (const id of input.characterIds)
-        if (!await api.characters.get(id, user))
+        if (!await call("characters.get", () => api.characters.get(id, user)))
           throw Error("\uC120\uD0DD\uD55C \uCE90\uB9AD\uD130\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      step("plan");
       const glossary = resolveGlossary(input.locales?.en, input.locales?.ko);
       const planned = buildEntries(input.docs, glossary);
-      const books = await allPages((opts) => api.world_books.list({ ...opts, userId: user }));
-      const saved = await api.userStorage.getJson("owned.json", { userId: user, fallback: null });
-      let book = saved?.id ? await api.world_books.get(saved.id, user) : null;
+      const books = await allPages((opts) => call("world_books.list", () => api.world_books.list({ ...opts, userId: user })));
+      const saved = await call("userStorage.getJson", () => api.userStorage.getJson("owned.json", { userId: user, fallback: null }));
+      let book = saved?.id ? await call("world_books.get", () => api.world_books.get(saved.id, user)) : null;
       if (book?.metadata?.docs_tutor_owner !== OWNER)
         book = null;
       if (!book) {
@@ -172,42 +238,51 @@ function createService(api) {
       }
       check();
       if (!book)
-        book = await api.world_books.create({ name: BOOK_NAME, description: "\uACF5\uC2DD \uAC00\uC774\uB4DC \uC601\uC5B4 \uC6D0\uBB38 \uAE30\uBC18 \uCD08\uBCF4\uC790\uC6A9 \uC9C0\uC2DD \xB7 \uD55C\uAD6D\uC5B4 \uB2F5\uBCC0", metadata: { docs_tutor_owner: OWNER } }, user);
-      await api.userStorage.setJson("owned.json", { id: book.id }, { userId: user });
-      const old = await allPages((opts) => api.world_books.entries.list(book.id, { ...opts, userId: user }));
+        book = await call("world_books.create", () => api.world_books.create({ name: BOOK_NAME, description: "\uACF5\uC2DD \uAC00\uC774\uB4DC \uC601\uC5B4 \uC6D0\uBB38 \uAE30\uBC18 \uCD08\uBCF4\uC790\uC6A9 \uC9C0\uC2DD \xB7 \uD55C\uAD6D\uC5B4 \uB2F5\uBCC0", metadata: { docs_tutor_owner: OWNER } }, user));
+      await call("userStorage.setJson", () => api.userStorage.setJson("owned.json", { id: book.id }, { userId: user }));
+      const old = await allPages((opts) => call("world_books.entries.list", () => api.world_books.entries.list(book.id, { ...opts, userId: user })));
       const owned = old.filter((e) => e.extensions?.[OWNER] === true);
       const retained = new Set;
+      step(`entries.write count=${planned.length}`);
       for (const entry of planned) {
         check();
         const existing = owned.find((e) => e.comment === entry.comment && !retained.has(e.id));
         if (existing) {
-          await api.world_books.entries.update(existing.id, entry, user);
+          await call("world_books.entries.update", () => api.world_books.entries.update(existing.id, entry, user));
           retained.add(existing.id);
         } else
-          await api.world_books.entries.create(book.id, entry, user);
+          await call("world_books.entries.create", () => api.world_books.entries.create(book.id, entry, user));
       }
+      step("entries.cleanup");
       for (const entry of owned)
         if (!retained.has(entry.id)) {
           check();
-          await api.world_books.entries.delete(entry.id, user);
+          await call("world_books.entries.delete", () => api.world_books.entries.delete(entry.id, user));
         }
+      step("characters.attach");
       const links = [];
       for (const id of [...new Set(input.characterIds)]) {
         check();
         try {
-          const current = await api.characters.get(id, user);
+          const current = await call("characters.get", () => api.characters.get(id, user));
           if (!current)
             throw Error("\uCE90\uB9AD\uD130\uAC00 \uC0AD\uC81C\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
           if (!current.world_book_ids.includes(book.id)) {
             check();
-            await api.characters.update(id, { world_book_ids: [...current.world_book_ids, book.id] }, user);
+            await call("characters.update", () => api.characters.update(id, { world_book_ids: [...current.world_book_ids, book.id] }, user));
           }
           links.push({ id, status: "linked" });
         } catch (error) {
+          if (error.cause instanceof HostTimeoutError || !alive)
+            throw error;
           links.push({ id, status: "failed", error: error.message });
         }
       }
+      step("complete");
       return { bookId: book.id, total: planned.length, links, constantCharacters: planned.at(-1).content.length, localeTerms: glossary.filter((t) => t.source.startsWith("installed:")).length };
+    } catch (error) {
+      step("failed");
+      throw error;
     } finally {
       busy.delete(user);
     }
@@ -218,22 +293,26 @@ function createService(api) {
 }
 
 // src/backend.js
-function install(api) {
-  const service = createService(api);
+function install(api, options) {
+  const service = createService(api, options);
   const off = api.onFrontendMessage(async (message, userId, frontendSessionId) => {
     if (!message || typeof message.id !== "string" || message.id.length > 100)
       return;
     try {
+      const progress = (step) => api.sendToFrontend({ id: message.id, step }, userId, { frontendSessionId });
+      if (api.log?.info)
+        api.log.info(`[docs-tutor] step ${message.op} received`);
+      progress(`${message.op} received`);
       let result;
       if (message.op === "characters")
-        result = await service.characters(userId);
+        result = await service.characters(userId, progress);
       else if (message.op === "run")
-        result = await service.run(userId, message.args || {});
+        result = await service.run(userId, message.args || {}, progress);
       else
         throw Error("\uC54C \uC218 \uC5C6\uB294 \uC694\uCCAD");
       api.sendToFrontend({ id: message.id, result }, userId, { frontendSessionId });
     } catch (error) {
-      api.sendToFrontend({ id: message.id, error: error.message }, userId, { frontendSessionId });
+      api.sendToFrontend({ id: message.id, error: error?.message || String(error) }, userId, { frontendSessionId });
     }
   });
   return () => {

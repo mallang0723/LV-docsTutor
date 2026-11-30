@@ -436,21 +436,44 @@ ${linkLines.join(`
   };
 }
 
+// src/timeout.js
+var HOST_TIMEOUT_MS = 30000;
+
+class HostTimeoutError extends Error {
+  constructor(label, ms) {
+    super(`${label}: ${ms / 1000}초 응답 시간 초과. 완료된 변경이 남을 수 있습니다. 서버 상태와 단계 로그를 확인하세요.`);
+    this.name = "HostTimeoutError";
+  }
+}
+async function withTimeout(label, invoke, ms = HOST_TIMEOUT_MS) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(invoke),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new HostTimeoutError(label, ms)), ms);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // src/documents.js
 async function readDocuments(fetcher = fetch) {
-  const response = await fetcher("/api/v1/docs/catalog");
+  const response = await withTimeout("docs.catalog", () => fetcher("/api/v1/docs/catalog"));
   if (!response.ok)
     throw Error(`docs를 읽지 못했습니다 (HTTP ${response.status}).`);
-  const catalog = await response.json();
+  const catalog = await withTimeout("docs.catalog body", () => response.json());
   if (!Array.isArray(catalog) || TARGET_DOCS.some((path) => !catalog.some((row) => row.path === path)))
     throw Error("문서 구조가 바뀌었습니다. 필요한 가이드가 없습니다.");
   const docs = [];
   for (const path of TARGET_DOCS) {
     const encoded = btoa(path).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-    const file = await fetcher(`/api/v1/docs/file/${encoded}`);
+    const file = await withTimeout(`docs/${path}`, () => fetcher(`/api/v1/docs/file/${encoded}`));
     if (!file.ok)
       throw Error(`docs/${path} 읽기 실패 (HTTP ${file.status}).`);
-    const content = await file.text();
+    const content = await withTimeout(`docs/${path} body`, () => file.text());
     if (!content.trim() || content.length > 150000 || /^\s*<!doctype html/i.test(content))
       throw Error(`docs/${path} 응답을 확인할 수 없습니다.`);
     docs.push({ path, content });
@@ -468,7 +491,7 @@ async function loadInstalledLocales(refs, loader = (url) => import(url)) {
   const cache = new Map;
   for (const ref of refs) {
     if (!cache.has(ref.url))
-      cache.set(ref.url, await loader(ref.url));
+      cache.set(ref.url, await withTimeout("locales.import", () => loader(ref.url)));
     const value = cache.get(ref.url)?.[ref.exportName]?.default;
     if (value && typeof value === "object")
       result[ref.language][ref.namespace] = value;
@@ -478,10 +501,10 @@ async function loadInstalledLocales(refs, loader = (url) => import(url)) {
 async function hostLocales(document2, fetcher = fetch) {
   const sources = [...document2.querySelectorAll('script[src],link[rel="modulepreload"][href]')].map((el) => new URL(el.src || el.href, document2.baseURI)).filter((url) => url.origin === location.origin && /^\/assets\/[\w-]+\.js$/.test(url.pathname));
   for (const url of sources.slice(0, 8)) {
-    const response = await fetcher(url.href);
+    const response = await withTimeout("locales.fetch", () => fetcher(url.href));
     if (!response.ok)
       continue;
-    const refs = discoverLocaleModules(await response.text(), url.href);
+    const refs = discoverLocaleModules(await withTimeout("locales.body", () => response.text()), url.href);
     if (refs.some((r) => r.language === "ko"))
       return loadInstalledLocales(refs);
   }
@@ -501,34 +524,67 @@ function newId(ctx) {
   return `${h.slice(0, 4).join("")}-${h.slice(4, 6).join("")}-${h.slice(6, 8).join("")}-${h.slice(8, 10).join("")}-${h.slice(10).join("")}`;
 }
 
-// src/frontend.js
-function setup(ctx) {
+// src/rpc.js
+function createRpc(ctx, { timeoutMs = HOST_TIMEOUT_MS + 5000 } = {}) {
+  const pending = new Map;
   let alive = true;
-  const controller = new AbortController, pending = new Map;
-  const rpc = (op, args = {}) => new Promise((resolve, reject) => {
-    if (!alive)
-      return reject(Error("확장이 비활성화되었습니다."));
-    const id = newId(ctx);
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(Error("응답 시간 초과. 서버 변경이 일부 완료되었을 수 있습니다. 상태를 확인한 뒤 재실행하세요."));
-    }, 300000);
-    pending.set(id, { resolve, reject, timer });
-    ctx.sendToBackend({ id, op, args });
-  });
+  const finish = (id, error, result) => {
+    const item = pending.get(id);
+    if (!item)
+      return;
+    pending.delete(id);
+    clearTimeout(item.timer);
+    if (error)
+      item.reject(error);
+    else
+      item.resolve(result);
+  };
+  const arm = (id, item) => {
+    clearTimeout(item.timer);
+    item.timer = setTimeout(() => finish(id, Error(`백엔드 응답 시간 초과 (${item.lastStep}). 서버 변경이 일부 완료되었을 수 있습니다. 단계 로그와 상태를 확인하세요.`)), timeoutMs);
+  };
   const off = ctx.onBackendMessage((message) => {
     const item = pending.get(message?.id);
     if (!item)
       return;
-    pending.delete(message.id);
-    clearTimeout(item.timer);
-    if (message.error)
-      item.reject(Error(message.error));
-    else
-      item.resolve(message.result);
+    if (typeof message.step === "string") {
+      item.lastStep = message.step;
+      arm(message.id, item);
+      item.progress?.(`로어북 작업: ${message.step}`);
+      return;
+    }
+    finish(message.id, message.error ? Error(message.error) : null, message.result);
   });
+  return {
+    request(op, args = {}, progress) {
+      return new Promise((resolve, reject) => {
+        if (!alive)
+          return reject(Error("확장이 비활성화되었습니다."));
+        const id = newId(ctx), item = { resolve, reject, progress, lastStep: "요청 수신 확인 대기" };
+        pending.set(id, item);
+        arm(id, item);
+        try {
+          ctx.sendToBackend({ id, op, args });
+        } catch (error) {
+          finish(id, error);
+        }
+      });
+    },
+    dispose() {
+      alive = false;
+      off();
+      for (const id of pending.keys())
+        finish(id, Error("확장이 비활성화되었습니다."));
+    }
+  };
+}
+
+// src/frontend.js
+function setup(ctx, { rpcTimeoutMs } = {}) {
+  let alive = true;
+  const controller = new AbortController, rpc = createRpc(ctx, { timeoutMs: rpcTimeoutMs });
   const fetcher = (url) => fetch(url, { credentials: "same-origin", signal: controller.signal });
-  const unmount = mountTutor(ctx, { listCharacters: () => rpc("characters") }, async (characterIds, progress) => {
+  const unmount = mountTutor(ctx, { listCharacters: () => rpc.request("characters") }, async (characterIds, progress) => {
     progress("공식 가이드 영어 원문 읽는 중... (번역·모델 호출 없음)");
     const docs = await readDocuments(fetcher);
     progress("설치된 한국어 UI 단어집 확인 중...");
@@ -541,7 +597,7 @@ function setup(ctx) {
     if (!alive)
       throw Error("확장이 비활성화되었습니다.");
     progress(`docs ${docs.length}편 읽기 완료. 로어북 항목 갱신·장착 중...`);
-    const result = await rpc("run", { docs, locales, characterIds });
+    const result = await rpc.request("run", { docs, locales, characterIds }, progress);
     progress(`항목 ${result.total}개 · 상시 지시문+단어집 ${result.constantCharacters}자 · 설치 UI 대응 ${result.localeTerms}개`);
     return result;
   });
@@ -549,12 +605,7 @@ function setup(ctx) {
     alive = false;
     controller.abort();
     unmount();
-    off();
-    for (const item of pending.values()) {
-      clearTimeout(item.timer);
-      item.reject(Error("확장이 비활성화되었습니다."));
-    }
-    pending.clear();
+    rpc.dispose();
   };
 }
 export {

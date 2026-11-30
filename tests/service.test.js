@@ -8,6 +8,7 @@ function fixture() {
   const books=[], entries=[], characters=[{id:'c1',name:'Test <character>',world_book_ids:['personal']}];
   const store={}; let writes=0;
   const api={
+    log:{info(){}},
     userStorage:{getJson:async(k)=>store[k]??null,setJson:async(k,v)=>{store[k]=structuredClone(v);}},
     characters:{list:async()=>({data:characters,total:characters.length}),get:async(id)=>structuredClone(characters.find(c=>c.id===id)),update:async(id,patch)=>{writes++;Object.assign(characters.find(c=>c.id===id),patch);}},
     world_books:{list:async()=>({data:books,total:books.length}),get:async(id)=>structuredClone(books.find(b=>b.id===id)),create:async(input)=>{writes++;const b={...input,id:'b'+next++};books.push(b);return b;},
@@ -80,4 +81,47 @@ test('disposed service and simultaneous run do not start extra writes',async()=>
   const writes=f.writes();service.dispose();
   await assert.rejects(service.run('u',f.input),/비활성화/);
   assert.equal(f.writes(),writes);
+});
+
+for(const path of ['characters.list','characters.get','world_books.list','userStorage.getJson',
+  'world_books.get','world_books.create','userStorage.setJson','world_books.entries.list',
+  'world_books.entries.create','world_books.entries.update','world_books.entries.delete','characters.update']) {
+  test(`every host call is bounded: ${path}`,async()=>{
+    const f=fixture(),logs=[];f.api.log.info=line=>logs.push(line);
+    const service=createService(f.api,{timeoutMs:10});
+    if(['world_books.get','world_books.entries.update','world_books.entries.delete'].includes(path)) {
+      const r=await service.run('u',f.input);
+      f.entries.push({id:'stale',world_book_id:r.bookId,comment:'stale',extensions:{[OWNER]:true}});
+    }
+    const parts=path.split('.'),method=parts.pop();
+    const owner=parts.reduce((value,key)=>value[key],f.api),original=owner[method];
+    let release;
+    owner[method]=()=>new Promise(resolve=>{release=resolve;});
+    const writesBefore=f.writes();
+    const invoke=()=>path==='characters.list'?service.characters('u'):service.run('u',f.input);
+    await assert.rejects(invoke(),error=>error.message.includes(path)&&error.message.includes('시간 초과'));
+    const writesAtTimeout=f.writes();
+    assert.ok(logs.includes(`[docs-tutor] step ${path} timeout`));
+    await assert.rejects(service.run('u',f.input),/완료 여부가 불명확/);
+    assert.equal(f.writes(),writesAtTimeout);
+    release(null);await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(f.writes(),writesAtTimeout,'late replies must not resume the abandoned run');
+    if(['characters.list','characters.get','world_books.list','userStorage.getJson','world_books.get','world_books.create'].includes(path))assert.equal(writesAtTimeout,writesBefore);
+    owner[method]=original;
+    await service.run('u',f.input);
+  });
+}
+
+test('permission failures name the call and stop before writes',async()=>{
+  const f=fixture();f.api.world_books.list=()=>{throw Error('Permission denied: world_books');};
+  await assert.rejects(createService(f.api).run('u',f.input),/world_books.list.*Permission denied/);
+  assert.equal(f.writes(),0);
+});
+
+test('dispose during an outstanding call prevents all subsequent mutations',async()=>{
+  const f=fixture(),service=createService(f.api);let resolve;
+  f.api.characters.get=()=>new Promise(r=>{resolve=r;});
+  const result=service.run('u',f.input);
+  await new Promise(r=>setImmediate(r));service.dispose();resolve(f.characters[0]);
+  await assert.rejects(result,/비활성화/);assert.equal(f.writes(),0);
 });

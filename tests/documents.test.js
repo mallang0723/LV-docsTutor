@@ -29,3 +29,21 @@ test('installed Vite same-key en and ko bundles resolved; absent ko does not imp
   const absent=await loadInstalledLocales(refs.slice(0,1),async()=>{called=true;});
   assert.deepEqual(absent,{en:{},ko:{}});assert.equal(called,false);
 });
+
+for(const stage of ['fetch','catalog body','file body','locale import']) {
+  test(`stalled host document operation rejects: ${stage}`,async(t)=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const never=()=>new Promise(()=>{});
+    const request=stage==='locale import'
+      ? loadInstalledLocales([{language:'ko',namespace:'chat',url:'https://app.test/assets/i18n/ko-test.js',exportName:'a'}],never)
+      : readDocuments(url=>{
+        if(stage==='fetch')return never();
+        if(url.endsWith('/catalog'))return Promise.resolve({ok:true,json:stage==='catalog body'?never:async()=>TARGET_DOCS.map(path=>({path}))});
+        return Promise.resolve({ok:true,text:never});
+      });
+    const rejected=assert.rejects(request,/30초 응답 시간 초과/);
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(30000);
+    await rejected;
+  });
+}
