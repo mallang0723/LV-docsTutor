@@ -490,16 +490,11 @@ async function hostLocales(document2, fetcher = fetch) {
 
 // src/ids.js
 var hex = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
-function uuid() {
-  const c = globalThis.crypto;
-  if (typeof c?.randomUUID === "function")
-    return c.randomUUID();
+function newId(ctx) {
+  if (typeof ctx?.uuid?.v4 === "function")
+    return ctx.uuid.v4();
   const b = new Uint8Array(16);
-  if (typeof c?.getRandomValues === "function")
-    c.getRandomValues(b);
-  else
-    for (let i = 0;i < 16; i++)
-      b[i] = Math.floor(Math.random() * 256);
+  globalThis.crypto.getRandomValues(b);
   b[6] = 64 | b[6] & 15;
   b[8] = 128 | b[8] & 63;
   const h = [...b].map((n) => hex[n]);
@@ -513,7 +508,7 @@ function setup(ctx) {
   const rpc = (op, args = {}) => new Promise((resolve, reject) => {
     if (!alive)
       return reject(Error("확장이 비활성화되었습니다."));
-    const id = uuid();
+    const id = newId(ctx);
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(Error("응답 시간 초과. 서버 변경이 일부 완료되었을 수 있습니다. 상태를 확인한 뒤 재실행하세요."));

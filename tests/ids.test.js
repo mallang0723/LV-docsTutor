@@ -1,30 +1,60 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {uuid} from '../src/ids.js';
+import {newId} from '../src/ids.js';
 
-// Plain http on a non-localhost address (a phone reaching the PC over Tailscale) is not a secure context:
-// crypto.randomUUID is missing there. Shadow the prototype method on the instance so it is really gone
-// (delete on the instance does not remove the prototype method), and always restore it.
 const V4=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-async function withoutWebCrypto(names,fn){
-  const c=globalThis.crypto;
-  for(const n of names)Object.defineProperty(c,n,{value:undefined,configurable:true,writable:true});
-  try{for(const n of names)assert.notEqual(typeof c[n],'function',n+' still callable');return await fn();}
-  finally{for(const n of names)delete c[n];}
+function withCrypto(crypto,fn){
+  const descriptor=Object.getOwnPropertyDescriptor(globalThis,'crypto');
+  Object.defineProperty(globalThis,'crypto',{value:crypto,configurable:true});
+  try{return fn();}
+  finally{if(descriptor)Object.defineProperty(globalThis,'crypto',descriptor);else delete globalThis.crypto;}
 }
 
-test('id fallbacks: getRandomValues, then Math.random, both give RFC 4122 v4 strings', async () => {
-  await withoutWebCrypto(['randomUUID'],()=>{const ids=Array.from({length:200},uuid);for(const id of ids)assert.match(id,V4);assert.equal(new Set(ids).size,ids.length);});
-  await withoutWebCrypto(['randomUUID','getRandomValues'],()=>{const ids=Array.from({length:200},uuid);for(const id of ids)assert.match(id,V4);assert.equal(new Set(ids).size,ids.length);});
-  assert.equal(typeof crypto.randomUUID,'function','restored');
-  assert.match(uuid(),V4);
+test('newId prefers the SDK and preserves its method receiver',()=>{
+  const expected='12345678-1234-4234-8234-123456789abc';
+  let calls=0;
+  const uuid={v4(){assert.equal(this,uuid);calls++;return expected;}};
+  withCrypto(undefined,()=>assert.equal(newId({uuid}),expected));
+  assert.equal(calls,1);
 });
 
-test('browser code makes ids only through the fallback helper', () => {
-  assert.ok(!readFileSync(new URL('../src/frontend.js',import.meta.url),'utf8').includes('crypto.randomUUID'));
-  const bundle=readFileSync(new URL('../dist/frontend.js',import.meta.url),'utf8');
-  assert.ok(!/\bcrypto\.randomUUID\s*\(/.test(bundle),'no direct crypto.randomUUID() call in dist/frontend.js');
-  assert.equal((bundle.match(/\brandomUUID\s*\(/g)||[]).length,1,'only the guarded call inside uuid()');
-  assert.match(bundle,/if \(typeof c\?\.randomUUID === "function"\)\s*return c\.randomUUID\(\);/);
+test('older hosts and HTTP/LAN use random bytes when SDK v4 is not a function',()=>{
+  let calls=0;
+  const crypto={getRandomValues(bytes){
+    assert.equal(this,crypto);
+    assert.ok(bytes instanceof Uint8Array);
+    assert.equal(bytes.length,16);
+    calls++;
+    return bytes.fill(255);
+  }};
+  // Fail even on a guarded read of the blocked API.
+  Object.defineProperty(crypto,'randomUUID',{get(){throw Error('blocked API accessed');}});
+  withCrypto(crypto,()=>{
+    for(const ctx of [undefined,null,{}, {uuid:null},{uuid:{}},{uuid:{v4:null}},{uuid:{v4:'unavailable'}}]){
+      assert.equal(newId(ctx),'ffffffff-ffff-4fff-bfff-ffffffffffff');
+    }
+  });
+  assert.equal(calls,7);
+});
+
+test('HTTP/LAN without the secure-context API sets v4 and variant bits',()=>{
+  withCrypto({getRandomValues:bytes=>bytes.fill(0)},()=>{
+    assert.equal(newId({}),'00000000-0000-4000-8000-000000000000');
+  });
+});
+
+test('random-byte fallback produces distinct RFC 4122 v4 IDs',()=>{
+  const ids=Array.from({length:200},()=>newId());
+  for(const id of ids)assert.match(id,V4);
+  assert.equal(new Set(ids).size,ids.length);
+});
+
+test('built frontend contains no blocked UUID API, including aliases and comments',()=>{
+  const manifest=JSON.parse(readFileSync(new URL('../spindle.json',import.meta.url),'utf8'));
+  const bundle=readFileSync(new URL('../'+manifest.entry_frontend,import.meta.url),'utf8');
+  // Intentionally stricter than the host scan: forbid the name anywhere in the artifact.
+  assert.doesNotMatch(bundle,/randomUUID/);
+  assert.match(bundle,/getRandomValues/);
+  assert.match(bundle,/newId\(ctx\)/);
 });
